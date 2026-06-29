@@ -1,0 +1,83 @@
+// Copyright 2026 The Swarm Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package envapi is the envelope's high-level API surface. In this PoC it
+// exposes a single test route to prove the envelope can stand up its own HTTP
+// API in-process against the embedded bee node.
+package envapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/ethersphere/bee/v2/pkg/node"
+	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
+)
+
+const (
+	optionEnvelopeAPIAddr  = "envelope-api-addr"
+	defaultEnvelopeAPIAddr = ":1733"
+
+	shutdownTimeout = 5 * time.Second
+)
+
+// Flags registers the envelope's flags onto bee's start command.
+func Flags(fs *pflag.FlagSet) {
+	fs.String(optionEnvelopeAPIAddr, defaultEnvelopeAPIAddr, "envelope high-level API listen address")
+}
+
+// newRouter builds the envelope's HTTP routes. The node handle is captured for
+// future high-level handlers; the PoC exposes a single test route that does not
+// depend on the node (so it may be nil in tests).
+func newRouter(b *node.Bee) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/envelope/ping", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintln(w, "pong")
+	})
+	return mux
+}
+
+// Start is the post-node-start hook. It boots the envelope's HTTP API in a
+// background goroutine bound to ctx and returns promptly, per the
+// WithPostNodeStart contract. A listen failure is returned synchronously so the
+// node start aborts cleanly.
+func Start(ctx context.Context, b *node.Bee, cfg *viper.Viper) error {
+	_, err := start(ctx, b, cfg)
+	return err
+}
+
+// start performs the listen+serve and returns the bound address. It is the
+// testable core of Start: tests drive it with a nil node and an ephemeral port.
+func start(ctx context.Context, b *node.Bee, cfg *viper.Viper) (string, error) {
+	addr := cfg.GetString(optionEnvelopeAPIAddr)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return "", fmt.Errorf("envelope api listen on %q: %w", addr, err)
+	}
+
+	srv := &http.Server{Handler: newRouter(b)}
+
+	// Bind the server lifecycle to ctx: shut down when the node shuts down.
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Printf("envelope api server error: %v\n", err)
+		}
+	}()
+
+	fmt.Printf("envelope API listening on %s\n", ln.Addr())
+	return ln.Addr().String(), nil
+}
